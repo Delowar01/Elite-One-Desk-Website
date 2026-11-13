@@ -174,19 +174,26 @@ export function middleware(request: NextRequest) {
    *
    * Next serves this rewrite by proxying it back into this server: it reads the
    * URL above as `localhost`, a different origin from the `127.0.0.1` it listens
-   * on. Its proxy (httpxy) keeps those connections in a keep-alive pool with no
-   * idle timeout, while Node closes an idle connection after its own keep-alive
-   * timeout (about 6 s). A request that took a pooled connection in the same
-   * moment failed — "Failed to proxy … read ECONNRESET" or "socket hang up" —
-   * and the visitor got a 500.
+   * on. Its proxy (httpxy) sends the hop through a shared keep-alive pool with
+   * no idle timeout, while Node closes an idle connection after its own
+   * keep-alive timeout (about 6 s). A request that took a pooled connection in
+   * the same moment failed — "Failed to proxy … read ECONNRESET" or "socket
+   * hang up" — and the visitor got a 500.
    *
-   * The proxy copies this request's headers onto the hop, and with
-   * `Connection: close` the hop's connection is closed after the answer instead
-   * of pooled, which is what Next 15's proxy did for every rewrite. Nothing is
-   * left in the pool, so nothing can go stale there. The answer carries the same
-   * `Connection: close` back, so the client's connection closes after an English
-   * page too — as it already does behind nginx's default upstream, and as it
-   * did on Next 15. tests/self-proxy.test.ts.
+   * The proxy copies this request's headers onto the hop. With
+   * `Connection: close` there, this server answers the hop with `close` and
+   * closes it, and the proxy's client destroys that socket instead of returning
+   * it to the pool — which is what Next 15's proxy did for every rewrite.
+   * Nothing is left in the pool, so nothing can go stale there. That holds while
+   * this rewrite is the only request proxied to the server's own port: a
+   * proxied request without the header would leave a pooled socket that an
+   * English hop could take.
+   *
+   * The proxy also copies the hop's answer headers back, so an English page
+   * answers `Connection: close` to its client as well, as on Next 15. Behind
+   * nginx's default upstream (HTTP/1.0) that changes nothing. Behind a
+   * keep-alive upstream, such as deploy/nginx.conf's, nginx opens a new
+   * connection to this server for each English page. tests/self-proxy.test.ts.
    */
   requestHeaders.set("connection", "close");
   return finish(NextResponse.rewrite(url, { request: { headers: requestHeaders } }));
