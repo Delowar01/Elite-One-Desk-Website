@@ -169,6 +169,26 @@ export function middleware(request: NextRequest) {
   url.pathname = `/${DEFAULT_LOCALE}${pathname === "/" ? "" : pathname}`;
 
   requestHeaders.set(REWRITE_MARKER, "1");
+  /**
+   * The hop gets a connection of its own (Batch 28, REL-OD1).
+   *
+   * Next serves this rewrite by proxying it back into this server: it reads the
+   * URL above as `localhost`, a different origin from the `127.0.0.1` it listens
+   * on. Its proxy (httpxy) keeps those connections in a keep-alive pool with no
+   * idle timeout, while Node closes an idle connection after its own keep-alive
+   * timeout (about 6 s). A request that took a pooled connection in the same
+   * moment failed — "Failed to proxy … read ECONNRESET" or "socket hang up" —
+   * and the visitor got a 500.
+   *
+   * The proxy copies this request's headers onto the hop, and with
+   * `Connection: close` the hop's connection is closed after the answer instead
+   * of pooled, which is what Next 15's proxy did for every rewrite. Nothing is
+   * left in the pool, so nothing can go stale there. The answer carries the same
+   * `Connection: close` back, so the client's connection closes after an English
+   * page too — as it already does behind nginx's default upstream, and as it
+   * did on Next 15. tests/self-proxy.test.ts.
+   */
+  requestHeaders.set("connection", "close");
   return finish(NextResponse.rewrite(url, { request: { headers: requestHeaders } }));
 }
 
