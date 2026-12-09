@@ -11,12 +11,12 @@
 #
 # This is the deployed RUNTIME, not the newest commit that has been used for
 # anything. The chain so far is aa1dbf5 from the Phase A deployment, then
-# 5999109, then bae53b2, then 91ec445, then b807663, then 902a0e6 — each
-# written here once it was live and verified. 93ec735 was never a runtime at
-# all: it added the TGA cutover repair and the service restructure was run
-# from an isolated 93ec735 worktree, but the web runtime was never switched to
-# it. Recording a commit that merely ran a script would check compatibility
-# against code nobody is serving.
+# 5999109, then bae53b2, then 91ec445, then b807663, then 902a0e6, then 83e76b9
+# — each written here once it was live and verified. 93ec735 was never a
+# runtime at all: it added the TGA cutover repair and the service restructure
+# was run from an isolated 93ec735 worktree, but the web runtime was never
+# switched to it. Recording a commit that merely ran a script would check
+# compatibility against code nobody is serving.
 #
 # 902a0e6 (Visual Editor V1, tag visual-editor-v1-rc) was deployed in Batch 20
 # with migrations 0000–0005: production checkout and runtime marker both
@@ -30,6 +30,12 @@
 # fallback, not the runtime the next release displaces, and not this file's
 # value. The next release keeps 902a0e6's runtime as its own rollback.
 #
+# 83e76b9 (Batch 28C) was deployed on 2026-12-06 with migrations 0006–0007:
+# production checkout and runtime marker both 83e76b9, service healthy.
+# 902a0e6 is no longer the previous release: its runtime is kept on the server
+# as a rollback copy (standalone.rollback-902a0e6-<stamp>). The next release
+# keeps 83e76b9's runtime as its own rollback.
+#
 # Update it as part of each release, after that release's runtime is live. Git
 # cannot infer it: `HEAD~1` is the previous commit, not the previous release, a
 # release is usually several commits, and a commit can be used without being
@@ -40,4 +46,4 @@
 #
 # First non-comment line is the commit. Override for a one-off run with
 # COMPAT_REF=<ref> npm test.
-902a0e6dc07963ec3a9df5855d685bcf03063d84
+83e76b94ba73cadfdab4a2352048da4b09965570
