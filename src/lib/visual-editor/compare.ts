@@ -1,6 +1,7 @@
 import { getBlock, type FieldDef, type ItemFieldDef } from "@/lib/cms/blocks";
 import { ITEM_ID_KEY } from "@/lib/cms/item-id";
 import { motionOf } from "@/lib/cms/motion";
+import { toPlainText } from "@/lib/cms/sanitize";
 import {
   effectiveSectionTarget,
   type MotionBranch,
@@ -111,18 +112,9 @@ export type PageDiff = {
 const EXCERPT = 90;
 const LANGUAGE = { en: "English", ar: "Arabic" } as const;
 
-/** Text as a person reads it: tags, entities and runs of whitespace gone. */
+/** Text as a person reads it: tags, entities and runs of whitespace gone (each reference read once, Batch 29). */
 function plainText(value: string): string {
-  return value
-    .replace(/<[^>]*>/g, " ")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/\s+/g, " ")
-    .trim();
+  return toPlainText(value);
 }
 
 /** Text as a person reads it, long text cut. */

@@ -556,14 +556,30 @@ async function holdArtwork(tx: Parameters<Parameters<typeof db.transaction>[0]>[
 /**
  * Imports the shipped artwork and attaches it wherever a picture slot is still
  * empty. Only nulls are filled, so an owner who has replaced an image keeps
- * their choice across re-runs. A picture an owner cleared is stored as null
- * too, so it is filled again: a known limitation of this function
- * (docs/release/release-hardening-batch-26.md §1.7), unchanged here.
+ * their choice across re-runs.
+ *
+ * A picture an owner cleared is stored as null too, and until Batch 29 it was
+ * filled again at every deploy, as was an image-text section on a custom page
+ * that never had a picture (docs/release/release-hardening-batch-26.md §1.7).
+ * A section's artwork is now attached only to a section nobody but the seed has
+ * written (`seededOnly`), so a cleared picture stays cleared.
  */
 /** A section whose `image` slot holds nothing: absent, or null. */
 function emptyPicture(published: unknown): boolean {
   const values = (published ?? {}) as Record<string, unknown>;
   return values.image === null || values.image === undefined;
+}
+
+/**
+ * A section only the seed has written: on a built-in page (`seedPage` makes
+ * only those; an editor's page is custom), published rather than pending, at
+ * revision 0 and with no editor recorded. Every save, publication and restore
+ * an editor makes goes through the revision guard, which moves the revision
+ * (`lib/db/revision.ts`); the seed and the row-id backfill never move it. So an
+ * owner who cleared a picture, or added the section, has moved it. Batch 29.
+ */
+function seededOnly(row: { kind: string; isDraftOnly: boolean; revision: number; updatedBy: number | null }): boolean {
+  return row.kind === "builtin" && !row.isDraftOnly && row.revision === 0 && row.updatedBy === null;
 }
 
 async function seedImagery() {
@@ -602,21 +618,32 @@ async function seedImagery() {
     "destination-feature": "egypt",
     "image-text": "one-desk",
   };
-  const sections = await db.select().from(pageSections);
+  const sectionColumns = {
+    id: pageSections.id,
+    blockType: pageSections.blockType,
+    published: pageSections.published,
+    isDraftOnly: pageSections.isDraftOnly,
+    revision: pageSections.revision,
+    updatedBy: pageSections.updatedBy,
+    kind: pages.kind,
+  };
+  const sections = await db.select(sectionColumns).from(pageSections).innerJoin(pages, eq(pages.id, pageSections.pageId));
   for (const section of sections) {
     const image = byBlock[section.blockType];
     const id = image ? ids.get(image) : undefined;
     if (!id) continue;
-    if (!emptyPicture(section.published)) continue;
-    // The row, read again under its lock — an editor may have chosen a picture
-    // since the list above was read — then the artwork, then the write.
+    if (!seededOnly(section) || !emptyPicture(section.published)) continue;
+    // The row, read again under its lock — an editor may have chosen a picture,
+    // or cleared one, since the list above was read — then the artwork, then
+    // the write. A page's kind does not change, so the join is read unlocked.
     await db.transaction(async (tx) => {
       const [row] = await tx
-        .select({ published: pageSections.published })
+        .select(sectionColumns)
         .from(pageSections)
+        .innerJoin(pages, eq(pages.id, pageSections.pageId))
         .where(eq(pageSections.id, section.id))
-        .for("no key update");
-      if (!row || !emptyPicture(row.published)) return;
+        .for("no key update", { of: pageSections });
+      if (!row || !seededOnly(row) || !emptyPicture(row.published)) return;
       if (!(await holdArtwork(tx, id))) return;
       await tx
         .update(pageSections)

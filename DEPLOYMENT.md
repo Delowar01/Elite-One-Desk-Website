@@ -151,6 +151,58 @@ straight off disk and proxies everything else. It deliberately does **not** add 
 `Content-Security-Policy` header: the application sets its own with a per-request
 nonce, and an nginx header would override it with something weaker.
 
+### Order tracking links (`/track/`) and the `www` redirect
+
+`deploy/nginx.conf` has neither of the following. The production server has
+both, and a server rebuilt from this file alone has to add them back.
+
+**`/track/<token>`.** Customers' order-tracking links are served by a separate
+internal system, not by this application.
+
+- The token in the address is the only credential, so the location must never
+  be logged.
+- It must take no cookies, and it must not let the address leak through a
+  referrer.
+
+The production block, with the internal system's address left out:
+
+```nginx
+# http {} level, once: limit_req_zone $binary_remote_addr zone=limit:10m rate=1r/s;
+location ^~ /track/ {
+    access_log off;
+    limit_req zone=limit burst=20 nodelay;
+    limit_req_status 429;
+    limit_except GET HEAD { deny all; }
+    proxy_pass http://<tracking-upstream>/api/public/track/;
+    proxy_http_version 1.1;
+    proxy_set_header Host <tracking-host>;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Cookie "";
+    proxy_hide_header Strict-Transport-Security;
+    proxy_hide_header Set-Cookie;
+    proxy_read_timeout 30;
+    proxy_hide_header X-Robots-Tag;
+    add_header X-Robots-Tag "noindex, nofollow, noarchive" always;
+    proxy_hide_header Referrer-Policy;
+    add_header Referrer-Policy no-referrer always;
+}
+```
+
+**The `www` server** only redirects to the bare domain:
+`return 301 https://eliteonedesk.com$request_uri;`. A tracking link opened on
+`www` carries its token in that request line, so the `www` server must not log
+requests either.
+
+- In production it writes no access log of its own, which leaves the
+  `http`-level `access_log off` in force.
+- If it is ever given one, add `access_log off;` to it.
+
+The nginx error log can still name a `/track/` address when a request is
+rate-limited or the internal system fails. Keep that log's access as narrow as
+the access log's.
+
 ## 6. HTTPS
 
 ```bash
@@ -190,13 +242,50 @@ and prunes anything older than 30 days.
 protecting is not a backup. Hostinger's snapshots plus an `rclone`/`rsync` job to
 object storage covers both failure modes.
 
-Restoring:
+Restoring the database:
 
 ```bash
 gunzip -c /var/backups/elite-one-desk/db-YYYYMMDD-HHMMSS.sql.gz \
   | psql "postgres://elite_one_desk:…@127.0.0.1:5432/elite_one_desk"
-tar -xzf /var/backups/elite-one-desk/uploads-YYYYMMDD-HHMMSS.tar.gz -C /var/www/elite-one-desk/
 ```
+
+### Restoring uploads
+
+The uploads archive is made from files the application wrote out of what
+editors uploaded, so the owners and permission bits stored in it are not to be
+trusted. `tar` run as root restores them as recorded. So never extract it as
+root with its own owners and modes, and never straight over the live directory.
+
+Instead, extract it as the application account into an empty directory, check
+it, and only then swap it in:
+
+```bash
+# 1. An empty directory beside the live one, owned by the application account.
+sudo -u eliteonedesk mkdir /var/www/elite-one-desk/uploads-restore
+
+# 2. Extract as that account, without the archive's owners or modes.
+#    The archive is root-only, so root reads it and the account unpacks it.
+sudo cat /var/backups/elite-one-desk/uploads-YYYYMMDD-HHMMSS.tar.gz \
+  | sudo -u eliteonedesk tar -xzf - --no-same-owner --no-same-permissions \
+      -C /var/www/elite-one-desk/uploads-restore
+
+# 3. Check what came out. The archive holds one directory, `uploads/`, with
+#    only regular files: no links, devices or other entries.
+sudo find /var/www/elite-one-desk/uploads-restore/uploads ! -type f ! -type d   # expect no output
+sudo find /var/www/elite-one-desk/uploads-restore/uploads -type f | wc -l       # compare with the archive
+
+# 4. Swap it in. Keep the old directory until the site is checked.
+sudo mv /var/www/elite-one-desk/uploads /var/www/elite-one-desk/uploads-before-restore
+sudo mv /var/www/elite-one-desk/uploads-restore/uploads /var/www/elite-one-desk/uploads
+sudo chmod 750 /var/www/elite-one-desk/uploads
+```
+
+`--no-same-owner` and `--no-same-permissions` matter only when root extracts.
+They are given anyway, so the line stays safe if someone runs it differently.
+
+The kept `uploads-before-restore` directory is a recovery copy: remove it only
+once the restored site has been checked, and only under whoever authorizes
+changes on the server.
 
 ## 9. Updating
 
@@ -898,6 +987,58 @@ It opens one `READ ONLY` transaction and reads the account id, email, role,
 active and flag columns — no password hash, no session — and it changes
 nothing. Nobody is locked out by the flag: the change page is always open to a
 flagged account, the owner's included.
+
+### Rotating a secret
+
+`AUTH_SECRET` and the database password live in the application's `.env`. A
+hardened server keeps a second, root-only copy of the same file: it is the file
+the systemd unit's `EnvironmentFile=` names, because the service manager should
+not read a file inside the application's tree. The app copy stays where it is,
+because the build and `deploy/backup.sh` read it.
+
+A rotation changes both copies, identically, before the restart:
+
+1. **Make the new value.**
+   - For `AUTH_SECRET`: `openssl rand -base64 48`.
+   - For the database password: a long random string.
+   - Never paste either into a terminal log, a ticket or chat.
+2. **The database password only, first:** set it on the role, with
+   `ALTER ROLE elite_one_desk PASSWORD '…'` in `psql` as the database
+   superuser. Connections already open stay open; new ones need the new value,
+   so go straight on to steps 3 to 5.
+3. **Edit the app copy** (`/var/www/elite-one-desk/app/.env`, as the application
+   account, mode 600).
+4. **Edit the root-only copy**, if the server has one, as root, mode 600 and
+   owned by root. Then compare the two copies without printing either:
+   `sudo cmp -s <app .env> <root copy> && echo SAME`. Anything but `SAME` is
+   a stop. On the production server, the release precheck (outside this
+   repository) also stops a deploy while they differ.
+5. **Restart the service** (`sudo systemctl restart elite-one-desk`), then check:
+   - `systemctl show -p MainPID,NRestarts elite-one-desk` shows a new MainPID;
+   - the home page answers 200;
+   - `journalctl -u elite-one-desk` since the restart is clean.
+
+Neither value is built into the application, so no rebuild is needed. A
+`NEXT_PUBLIC_*` value is different: it is fixed into the build, and changing one
+needs a release.
+
+What rotating `AUTH_SECRET` changes:
+
+- **Sign-in is unaffected.** A session is found by the plain hash of its own
+  token, so nobody is signed out.
+- **Stored IP hashes** (beside sessions, login attempts and the enquiry form's
+  rate limits) no longer match new ones. Login and enquiry rate counting starts
+  again.
+- **Admin edit forms opened before the restart** carry a signature made with the
+  old secret. They are not accepted as they are, so reload them.
+
+Kept rollback runtimes and build copies hold the old values in their own
+`.env` (mode 600, see `seal_env` in `deploy/deploy.sh`).
+
+- A rolled-back release still runs with the new values, because the service
+  sets them and Next does not override a variable that is already set.
+- The old copies are recovery artifacts. They are not removed as part of a
+  rotation.
 
 ## 10. After the first deployment
 

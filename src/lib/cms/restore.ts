@@ -91,10 +91,10 @@ export type RestorePlan = {
  * `validatePageSnapshot` is the whole of it — content through the block
  * registry, styles through the token vocabulary, unknown block types dropped —
  * and running it again on a snapshot that already came out of it costs a
- * rebuild and changes nothing, except rich text: the sanitizer escapes the
- * character references it wrote itself again on every pass, a defect older
- * than this code (docs/release/release-hardening-batch-26.md §11). That is the
- * point: `planRestore` is exported and takes a `PageSnapshot`, so the guarantee
+ * rebuild and changes nothing — rich text included since Batch 29, when the
+ * sanitizer became idempotent (it used to escape the character references it
+ * had written itself again on every pass: release-hardening-batch-26.md §11).
+ * That is the point: `planRestore` is exported and takes a `PageSnapshot`, so the guarantee
  * cannot depend on every caller having read it from `page_versions` first.
  */
 export function revalidateSnapshot(snapshot: PageSnapshot): PageSnapshot {

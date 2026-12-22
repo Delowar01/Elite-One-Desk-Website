@@ -93,6 +93,9 @@ directory lock.
 | `server-staging.test.ts` | the test servers' own trees (19C): each serves the build's own static chunks and `public/` files, hard-linked, and staging other trees again and again leaves every file a staged tree serves exactly as it was — inode, size, mtime and content — with the shared standalone tree never written. It is what three servers restarting at once used to break: each start rewrote, in place, the chunks the running ones were serving, and a browser could be handed an empty one |
 | `self-proxy.test.ts` | the English rewrite's hop back into the server keeps no pooled connection (Batch 28, REL-OD1): after an English page asked for with keep-alive, after two in a row, and after one asked for with no `Connection` header (nginx's keep-alive upstream), the server process holds no connection to its own port — read from its own file descriptors and the kernel's socket table, so Linux only, and each look first proves it sees the server's own sockets. An English page answers `Connection: close`; a client asking to close and the Arabic edition are unchanged. A pooled hop is what the keep-alive race needed, and a stale one was a 500 |
 | `media-head.test.ts` | the picture route answers HEAD itself (Batch 29, GHSA-88fg-wmqf-r2vf), against a production build with a 24 MiB file: GET's headers and no body · 64 HEADs at once all answer and GET still sends every byte · a missing name is a bodiless 404 |
+| `rich-text-sanitize.test.ts` | rich text is escaped once however often it is saved (Batch 29), without a database: the case Batch 26 measured, a corpus and 5 000 seeded random inputs are idempotent · every value the previous sanitizer stored comes out unchanged and text already escaped twice is carried as it is · a link address is checked as the browser reads it (decoded, no tab or line break, `\` counted as `/`) · the output holds only the allowed tags, `href`/`target`/`rel` and the five references |
+| `rich-text-round-trip.test.ts` | the same through the real actions against the running app: the Pages screen's form saved again and again, the Visual Editor's autosave, publishing and restoring the publication all leave the text as the first save stored it · text stored escaped twice is not escaped further |
+| `layout-discard-lock-order.test.ts` | a layout discard locks the page row before any section (Batch 29): with the page row held, the discard is seen waiting and the pending section can still be locked `NOWAIT`; let go, the discard removes it |
 
 ## Server Actions
 
@@ -129,7 +132,7 @@ back by calling `emit(value)`; nothing in between is mocked.
 
 ## Ports
 
-The server tests bind `3411`–`3414`, `3421`, `3431`, `3441`–`3451`, `3461`, `3471`, `3481`, `3502`–`3504`, `3507`–`3514`, `3526`, `3529` (and `server-staging.test.ts` names trees `3505` and `3506` without starting a server) —
+The server tests bind `3411`–`3414`, `3421`, `3431`, `3441`–`3451`, `3461`, `3471`, `3481`, `3502`–`3504`, `3507`–`3514`, `3526`, `3529`–`3531` (and `server-staging.test.ts` names trees `3505` and `3506` without starting a server) —
 one port per file, never shared. `node --test` runs the files in parallel, so
 two files on one port is not a style point: whichever starts second fails to
 bind, or worse, answers the first one's questions. `build-isolation.test.ts`

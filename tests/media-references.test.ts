@@ -125,12 +125,15 @@ const imageText = (image: number | null, title = "A picture and its words"): Val
 });
 
 let pages = 0;
-/** A published page of its own with one image-text section, nothing pending: every race starts clean. */
-async function freshPage(image: number | null = null): Promise<{ pageId: number; sectionId: number }> {
+/**
+ * A published page of its own with one image-text section, nothing pending: every race starts clean.
+ * `builtin` makes the kind of page the seed makes, whose untouched sections it still gives artwork (Batch 29).
+ */
+async function freshPage(image: number | null = null, kind: "custom" | "builtin" = "custom"): Promise<{ pageId: number; sectionId: number }> {
   pages += 1;
   const slug = `media-refs-${RUN}-${pages}`;
   const [page] = await sql<{ id: number }[]>`
-    insert into pages (slug, kind, title_en, is_published) values (${slug}, 'custom', ${slug}, true) returning id`;
+    insert into pages (slug, kind, title_en, is_published) values (${slug}, ${kind}::page_kind, ${slug}, true) returning id`;
   const [section] = await sql<{ id: number }[]>`
     insert into page_sections (page_id, block_type, position, is_published, published)
     values (${page!.id}, 'image-text', 0, true, ${sql.json(imageText(image) as never)}) returning id`;
@@ -1392,7 +1395,8 @@ describe("26 · the deploy's scripts: the seed's shipped artwork, the row-id bac
 
   test("the seed first: it holds the artwork it attaches to an empty picture — the delete waits for it, then counts the section and refuses", async () => {
     const one = await artwork();
-    const { sectionId } = await freshPage(null);
+    // A section only the seed has written: since Batch 29 the only kind it gives artwork.
+    const { sectionId } = await freshPage(null, "builtin");
     const release = await arm("commit", "page_sections");
     try {
       const seeding = runSeed();
@@ -1421,7 +1425,7 @@ describe("26 · the deploy's scripts: the seed's shipped artwork, the row-id bac
       await tx`update page_sections set draft = jsonb_set(draft, '{image}', 'null'::jsonb)
                 where draft ->> 'image' = ${String(one.id)}`;
     });
-    const { sectionId } = await freshPage(null);
+    const { sectionId } = await freshPage(null, "builtin");
     const release = await arm("commit", "media");
     try {
       const deleting = deleteMedia(one);
@@ -1441,6 +1445,34 @@ describe("26 · the deploy's scripts: the seed's shipped artwork, the row-id bac
     const [{ n }] = await sql<{ n: number }[]>`
       select count(*)::int as n from page_sections where block_type = 'image-text' and published ->> 'image' = ${String(one.id)}`;
     assert.equal(n, 0, "a section names the deleted artwork");
+    await assertNothingDangles();
+  });
+
+  test("29 · a picture an owner cleared stays cleared, and a custom page's section is not given artwork, when the seed runs again", async () => {
+    // The test before this one deletes the shipped artwork; a seed run imports it again, whatever ran before.
+    const reimported = await runSeed();
+    assert.equal(reimported.code, 0, reimported.output.slice(-2000));
+    const one = await artwork();
+    // Cleared through the Pages screen's form, as an owner clears one: the save moves the revision.
+    const { sectionId: cleared } = await freshPage(one.id, "builtin");
+    const before = await section(cleared);
+    const saved = await pagesScreen("saveSectionAndPublish", {
+      id: cleared,
+      expectedRevision: before.revision,
+      values: JSON.stringify({ ...before.published, image: null }),
+    });
+    assert.equal(saved.ok, true, saved.message);
+    assert.equal((await section(cleared)).published.image, null);
+    // An image-text section on an editor's own page that never had a picture.
+    const { sectionId: custom } = await freshPage(null, "custom");
+    // And one the seed alone has written, which it still fills.
+    const { sectionId: untouched } = await freshPage(null, "builtin");
+
+    const seeded = await runSeed();
+    assert.equal(seeded.code, 0, seeded.output.slice(-2000));
+    assert.equal((await section(cleared)).published.image, null, "the seed filled a picture an owner cleared");
+    assert.equal((await section(custom)).published.image, null, "the seed gave artwork to a custom page's section");
+    assert.equal((await section(untouched)).published.image, one.id, "the seed no longer fills an untouched section");
     await assertNothingDangles();
   });
 
