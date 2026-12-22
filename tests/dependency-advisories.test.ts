@@ -233,4 +233,12 @@ describe("29 · the advisories Batch 29 fixed stay fixed", () => {
     const shipped = older.filter(([key]) => !(lock.packages[key] as { dev?: boolean }).dev);
     assert.deepEqual(shipped, [], "a semver copy before 7.x is not dev-only");
   });
+
+  test("cross-spawn is past GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh and GHSA-w3gc-668g-rf8f (all fixed in 7.1.1)", () => {
+    // Windows-only and dev-only (through ESLint), accepted on 5 Dec as not reachable; Batch 29 takes the fix anyway,
+    // because the development machines are Windows.
+    const copies = versionsOf("cross-spawn");
+    assert.ok(copies.length > 0);
+    for (const [key, version] of copies) assert.ok(atLeast(version, "7.1.1"), `${key}: ${version}`);
+  });
 });

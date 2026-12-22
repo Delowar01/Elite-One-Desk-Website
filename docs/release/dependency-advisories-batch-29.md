@@ -34,19 +34,27 @@ The media route now exports HEAD (see below).
 | Tree | Before (Batch 28 lockfile) | After |
 |---|---|---|
 | Production (`--omit=dev`) | 3: zod high, source-map-js high, semver moderate | **0** |
-| Full | 15: 1 critical, 2 high, 12 moderate | 13: 1 critical, 0 high, 12 moderate |
+| Full | 15: 1 critical, 2 high, 12 moderate | after the first commit: 13 (1 critical, 0 high, 12 moderate); after the qualification fixes: **12 (0 critical, 0 high, 12 moderate)** |
 
-The full tree's remainder is development tooling only, and each item was decided before:
+`npm audit` counts each package once, at its worst advisory. So "0 high" beside "1 critical" hid two High advisories inside the one critical package, `cross-spawn`.
 
-- **`cross-spawn` 7.0.6:** critical, Windows-only, through ESLint. The Owner accepted it on 5 Dec.
-- **`minimatch`:** GHSA-g3hv and GHSA-c859, through typescript-eslint. GHSA-c859 was accepted on 5 Dec.
-- **`esbuild` through `drizzle-kit`:** accepted since Batch 23.
+**`cross-spawn` 7.0.6 → 7.1.2** (the qualification fixes, lockfile only):
+- The three advisories it clears are GHSA-ghv9-86vm-4v8m (critical), GHSA-m6qr-m48x-3xhh (high) and GHSA-w3gc-668g-rf8f (high). All three are Windows-only, and they reach this project only through ESLint, a dev dependency.
+- On 5 Dec the Owner accepted all three, by name, as not reachable (Website record of 5 Dec, R5). Today's audit matched that classification point by point: same version, same path, dev-only.
+- The fix is taken anyway, because the development machines run Windows.
+- 7.1.2 is inside ESLint's own range, and its dependencies are unchanged, so exactly one lockfile entry changes. `tests/dependency-advisories.test.ts` holds the floor (7.1.1).
+
+Next.js bundles an older copy of `cross-spawn` of its own (`next/dist/compiled/cross-spawn`). `npm audit` cannot see it. Only Next's package-install and TypeScript-CLI helpers use it, never the request path, and the advisories need Windows. It is not reachable on the Linux server. Only a Next release can change it.
+
+What remains is development tooling only:
+
+- **`minimatch` 10.2.6, through typescript-eslint:** GHSA-c859 (accepted on 5 Dec) and GHSA-g3hv (moderate; no recorded acceptance names it). Both apply to lint-time globbing over the repository's own files, with no outside input, so the same not-reachable classification applies. Refreshing typescript-eslint to 8.73 or later would clear both, but it moves about ten lint packages and adds one; that is left for a later batch.
+- **`esbuild` through `drizzle-kit`:** accepted since Batch 23. No non-breaking fix exists.
 - **Dev copies of `semver` 6.3.1:** Babel and ESLint plugins. They are marked dev in the lockfile, and the test checks that they stay that way.
 
-A lockfile-only refresh of the lint chain would clear `cross-spawn` and `minimatch`. That is left for a separate commit, so that this one stays limited to what reaches the server.
-
 Evidence:
-- `docs/release/evidence/batch-29-npm-audit-2026-12-22.json`
+- `docs/release/evidence/batch-29-npm-audit-2026-12-22.json` (after the first commit, before the `cross-spawn` fix)
+- `docs/release/evidence/batch-29-npm-audit-after-cross-spawn-2026-12-22.json` (the full tree after it)
 - `docs/release/evidence/batch-29-npm-audit-omit-dev-2026-12-22.json`
 
 The versions are held by the `29 ·` block of `tests/dependency-advisories.test.ts`.

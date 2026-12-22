@@ -242,12 +242,66 @@ and prunes anything older than 30 days.
 protecting is not a backup. Hostinger's snapshots plus an `rclone`/`rsync` job to
 object storage covers both failure modes.
 
-Restoring the database:
+### Restoring the database
+
+The dump is plain SQL made with `--clean --if-exists`: replaying it drops and
+recreates every table it holds. So never feed it straight to the live database.
+Check the file, try it on a scratch database, keep a way back, then restore in
+one transaction, so a failure part-way changes nothing.
 
 ```bash
-gunzip -c /var/backups/elite-one-desk/db-YYYYMMDD-HHMMSS.sql.gz \
-  | psql "postgres://elite_one_desk:…@127.0.0.1:5432/elite_one_desk"
+B=/var/backups/elite-one-desk/db-YYYYMMDD-HHMMSS.sql.gz
+URL="postgres://elite_one_desk:…@127.0.0.1:5432"
+
+# 1. Integrity: the archive is whole and the dump ran to its end.
+sudo gzip -t "$B"                                              # expect no output
+sudo gunzip -c "$B" | tail -n 8 | grep -c 'PostgreSQL database dump complete'   # expect 1
+
+# 2. Staging: replay it into an empty scratch database first.
+sudo -u postgres createdb -O elite_one_desk elite_one_desk_restore_check
+sudo gunzip -c "$B" | psql -X -q -v ON_ERROR_STOP=1 --single-transaction \
+  "$URL/elite_one_desk_restore_check"
 ```
+
+Then look at what came back: the row count of every table, next to the live
+database's. The live one will have moved on since the backup, but nothing
+should be empty that is not empty live, and the migration count should match
+the release the backup was taken under:
+
+```bash
+ROWS="select table_name, (xpath('/row/c/text()', query_to_xml(format(
+  'select count(*) as c from public.%I', table_name), false, true, '')))[1]::text
+  from information_schema.tables where table_schema = 'public'
+  and table_type = 'BASE TABLE' order by 1"
+diff <(psql -XAt "$URL/elite_one_desk" -c "$ROWS") \
+     <(psql -XAt "$URL/elite_one_desk_restore_check" -c "$ROWS")
+psql -XAt "$URL/elite_one_desk_restore_check" -c "select count(*) from drizzle.__drizzle_migrations"
+```
+
+Only when the scratch copy looks right, restore the live database:
+
+```bash
+# 3. A way back: stop the site and dump the live database as it is now,
+#    into a directory of its own.
+sudo systemctl stop elite-one-desk
+sudo BACKUP_DIR=/var/backups/elite-one-desk/before-restore /usr/local/bin/elite-one-desk-backup
+
+# 4. Restore in one transaction: if any statement fails, nothing changes.
+sudo gunzip -c "$B" | psql -X -q -v ON_ERROR_STOP=1 --single-transaction "$URL/elite_one_desk"
+
+# 5. If the backup predates the running release, bring the schema forward
+#    (only the newer migrations run), then start and check the site.
+sudo -u eliteonedesk npm run db:migrate     # from the release directory
+sudo systemctl start elite-one-desk
+```
+
+**Rolling back.** If the restored site is wrong, stop it and replay the
+`before-restore` dump with step 4, then start it again.
+
+Drop `elite_one_desk_restore_check` once you are done
+(`sudo -u postgres dropdb elite_one_desk_restore_check`). Keep the
+`before-restore` dump until the restored site has been checked, and remove it
+only under whoever authorizes changes on the server.
 
 ### Restoring uploads
 
@@ -272,7 +326,8 @@ sudo cat /var/backups/elite-one-desk/uploads-YYYYMMDD-HHMMSS.tar.gz \
 # 3. Check what came out. The archive holds one directory, `uploads/`, with
 #    only regular files: no links, devices or other entries.
 sudo find /var/www/elite-one-desk/uploads-restore/uploads ! -type f ! -type d   # expect no output
-sudo find /var/www/elite-one-desk/uploads-restore/uploads -type f | wc -l       # compare with the archive
+sudo find /var/www/elite-one-desk/uploads-restore/uploads -type f | wc -l       # the same number as:
+sudo tar -tzvf /var/backups/elite-one-desk/uploads-YYYYMMDD-HHMMSS.tar.gz | grep -c '^-'
 
 # 4. Swap it in. Keep the old directory until the site is checked.
 sudo mv /var/www/elite-one-desk/uploads /var/www/elite-one-desk/uploads-before-restore
@@ -282,6 +337,13 @@ sudo chmod 750 /var/www/elite-one-desk/uploads
 
 `--no-same-owner` and `--no-same-permissions` matter only when root extracts.
 They are given anyway, so the line stays safe if someone runs it differently.
+
+**Rolling back.** If the restored pictures are wrong, put the old directory back:
+
+```bash
+sudo mv /var/www/elite-one-desk/uploads /var/www/elite-one-desk/uploads-restore/uploads-rejected
+sudo mv /var/www/elite-one-desk/uploads-before-restore /var/www/elite-one-desk/uploads
+```
 
 The kept `uploads-before-restore` directory is a recovery copy: remove it only
 once the restored site has been checked, and only under whoever authorizes
@@ -728,9 +790,15 @@ than shape.
   today is of that kind.
 - It is idempotent and does not overwrite: `onConflictDoNothing` for settings,
   packages and destinations; explicit "already present — skipped" guards for
-  navigation, pages and FAQs; catalogue rows looked up by slug before insert;
-  imagery applied only `where image_id is null`. The taxonomy-state check makes
-  it decline the catalogue entirely on a pre-restructure database.
+  navigation, pages and FAQs; catalogue rows looked up by slug before insert.
+  Shipped pictures, and a shipped package's destination, are filled only where
+  the slot is empty **and** nobody but the seed has written the record: a
+  built-in section still at revision 0, a category or package whose
+  `updated_at` still equals its `created_at`. A picture an owner cleared is
+  stored as empty too, and until Batch 29 the seed filled it again at every
+  deploy. Pictures refilled that way by earlier deploys are not reverted. The
+  taxonomy-state check makes it decline the catalogue entirely on a
+  pre-restructure database.
 - **One deliberate exception.** `seedRolesAndPermissions` uses
   `onConflictDoUpdate` on `permissions.key`, rewriting `label` and `group_name`.
   That is how a permission's wording is corrected — it is admin-facing text, not
