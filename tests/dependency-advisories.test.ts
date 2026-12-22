@@ -57,6 +57,22 @@ function sources(dir: string, extensions = [".ts", ".tsx", ".mts"]): [string, st
   return out;
 }
 
+/** The lockfile's copies of a package, and a plain x.y.z comparison (Batch 23; module scope since Batch 29). */
+const lock = JSON.parse(readFileSync(path.join(REPO_ROOT, "package-lock.json"), "utf8")) as {
+  packages: Record<string, { version?: string }>;
+};
+const versionsOf = (name: string) =>
+  Object.entries(lock.packages)
+    .filter(([key]) => key === `node_modules/${name}` || key.endsWith(`/node_modules/${name}`))
+    .map(([key, entry]) => [key, entry.version ?? ""] as const);
+const atLeast = (version: string, floor: string) => {
+  const [a, b] = [version, floor].map((value) => value.split(".").map((part) => Number.parseInt(part, 10)));
+  for (let index = 0; index < 3; index += 1) {
+    if (a![index]! !== b![index]!) return a![index]! > b![index]!;
+  }
+  return true;
+};
+
 describe("19B · dependency advisories the release candidate keeps unreachable", () => {
   test("drizzle-orm: no identifier, alias or CTE is ever built at runtime — every name comes from the schema in code", () => {
     const offenders = sources("src").flatMap(([file, text]) =>
@@ -99,21 +115,6 @@ describe("19B · dependency advisories the release candidate keeps unreachable",
 });
 
 describe("23 · the advisories Batch 23 fixed stay fixed", () => {
-  const lock = JSON.parse(readFileSync(path.join(REPO_ROOT, "package-lock.json"), "utf8")) as {
-    packages: Record<string, { version?: string }>;
-  };
-  const versionsOf = (name: string) =>
-    Object.entries(lock.packages)
-      .filter(([key]) => key === `node_modules/${name}` || key.endsWith(`/node_modules/${name}`))
-      .map(([key, entry]) => [key, entry.version ?? ""] as const);
-  const atLeast = (version: string, floor: string) => {
-    const [a, b] = [version, floor].map((value) => value.split(".").map((part) => Number.parseInt(part, 10)));
-    for (let index = 0; index < 3; index += 1) {
-      if (a![index]! !== b![index]!) return a![index]! > b![index]!;
-    }
-    return true;
-  };
-
   test("drizzle-orm is at a release that escapes identifiers (GHSA-gpj5-g38j-94v9 fixed in 0.45.2)", () => {
     const found = versionsOf("drizzle-orm");
     assert.deepEqual(found.map(([key]) => key), ["node_modules/drizzle-orm"], "one drizzle-orm, at the top");
@@ -194,5 +195,42 @@ describe("25 · the advisory published since Batch 24 stays out of the running a
     // The guard on the guard: a walk that read nothing would find nothing.
     assert.ok(read > 500, `only ${read} server files read — the walk looks wrong`);
     assert.deepEqual(naming, [], "something in the server names source-map-js");
+  });
+});
+
+describe("29 · the advisories Batch 29 fixed stay fixed", () => {
+  // The December 2026 Next.js security release (fixed in 16.5.2 and nowhere on
+  // the 16.4 line; `npm audit` did not list it when Batch 29 was made), and the
+  // three advisories `npm audit --omit=dev` listed on Batch 28's lockfile.
+  // docs/release/dependency-advisories-batch-29.md classifies each one.
+  const one = (name: string) => {
+    const found = versionsOf(name);
+    assert.deepEqual(found.map(([key]) => key), [`node_modules/${name}`], `one ${name}, at the top`);
+    return found[0]![1];
+  };
+
+  test("next is at a release with the December 2026 security fixes (16.5.2 or later)", () => {
+    const version = one("next");
+    assert.ok(atLeast(version, "16.5.2"), `next ${version}`);
+    for (const [key, found] of versionsOf("eslint-config-next")) assert.equal(found, version, key);
+  });
+
+  test("zod is past GHSA-mrhx-c7xc-m3w5 (fixed in 4.6.6)", () => {
+    const version = one("zod");
+    assert.ok(atLeast(version, "4.6.6"), `zod ${version}`);
+  });
+
+  test("source-map-js is past GHSA-68fv-2mgg-jv7q (fixed in 1.2.2)", () => {
+    for (const [key, version] of versionsOf("source-map-js")) assert.ok(atLeast(version, "1.2.2"), `${key}: ${version}`);
+  });
+
+  test("semver on the 7.x line, which sharp ships to the server, is past GHSA-rfgr-cjwv-66j6 (fixed in 7.8.6)", () => {
+    const seven = versionsOf("semver").filter(([, version]) => version.startsWith("7."));
+    assert.ok(seven.length > 0);
+    for (const [key, version] of seven) assert.ok(atLeast(version, "7.8.6"), `${key}: ${version}`);
+    // The 6.x copies (fixed only in 6.3.2) are lint and build tooling: each is a dev entry.
+    const older = versionsOf("semver").filter(([, version]) => !version.startsWith("7."));
+    const shipped = older.filter(([key]) => !(lock.packages[key] as { dev?: boolean }).dev);
+    assert.deepEqual(shipped, [], "a semver copy before 7.x is not dev-only");
   });
 });

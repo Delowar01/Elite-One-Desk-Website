@@ -20,15 +20,42 @@ const TYPES: Record<string, string> = {
  * Serves uploaded media from UPLOAD_DIR.
  *
  * Files are immutable once written — a replacement is a new upload with a new
- * name — so everything is cached for a year. In production Nginx serves this
- * directory directly (see deploy/nginx.conf) and never reaches Node; this route
- * is what makes development identical and what keeps the app working if the
- * alias is ever removed.
+ * name — so everything is cached for a year. `deploy/nginx.conf` serves this
+ * directory straight off disk, but the production server's vhost has no such
+ * alias and sends `/media/` here (Batch 28's record of its nginx; corrected in
+ * Batch 29), so this route serves production's pictures as well as
+ * development's.
  */
 export async function GET(
   _request: Request,
   { params }: { params: Promise<{ path: string[] }> },
 ) {
+  const found = await locate(params);
+  if (found instanceof Response) return found;
+  const stream = Readable.toWeb(createReadStream(found.full)) as WebReadableStream<Uint8Array>;
+  return new Response(stream as unknown as BodyInit, { headers: found.headers });
+}
+
+/**
+ * HEAD answers with GET's headers and no body, and never opens the file.
+ *
+ * Without its own handler Next answers a HEAD by running GET and discarding
+ * the stream, which the December 2026 Next.js security release names as a
+ * denial-of-service path for streaming route handlers (GHSA-88fg-wmqf-r2vf;
+ * the advisory's own workaround is this export). Batch 29.
+ */
+export async function HEAD(
+  _request: Request,
+  { params }: { params: Promise<{ path: string[] }> },
+) {
+  const found = await locate(params);
+  if (found instanceof Response) return new Response(null, { status: found.status });
+  return new Response(null, { headers: found.headers });
+}
+
+async function locate(
+  params: Promise<{ path: string[] }>,
+): Promise<Response | { full: string; headers: Headers }> {
   const { path: segments } = await params;
   // The store is flat: one segment, and nothing that looks like a traversal —
   // or `share/<stem>.webp`, a share image's 1600 rendition at the address
@@ -69,6 +96,5 @@ export async function GET(
     );
   }
 
-  const stream = Readable.toWeb(createReadStream(full)) as WebReadableStream<Uint8Array>;
-  return new Response(stream as unknown as BodyInit, { headers });
+  return { full, headers };
 }
