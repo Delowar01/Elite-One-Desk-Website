@@ -284,7 +284,7 @@ Only when the scratch copy looks right, restore the live database:
 # 3. A way back: stop the site and dump the live database as it is now,
 #    into a directory of its own.
 sudo systemctl stop elite-one-desk
-sudo BACKUP_DIR=/var/backups/elite-one-desk/before-restore /usr/local/bin/elite-one-desk-backup
+sudo env BACKUP_DIR=/var/backups/elite-one-desk/before-restore /usr/local/bin/elite-one-desk-backup
 
 # 4. Restore in one transaction: if any statement fails, nothing changes.
 sudo gunzip -c "$B" | psql -X -q -v ON_ERROR_STOP=1 --single-transaction "$URL/elite_one_desk"
@@ -324,8 +324,10 @@ sudo cat /var/backups/elite-one-desk/uploads-YYYYMMDD-HHMMSS.tar.gz \
       -C /var/www/elite-one-desk/uploads-restore
 
 # 3. Check what came out. The archive holds one directory, `uploads/`, with
-#    only regular files: no links, devices or other entries.
+#    only regular files: no links, devices or other entries, and no file
+#    marked to run as its owner (setuid or setgid). Any output: stop.
 sudo find /var/www/elite-one-desk/uploads-restore/uploads ! -type f ! -type d   # expect no output
+sudo find /var/www/elite-one-desk/uploads-restore/uploads -perm /6000          # expect no output
 sudo find /var/www/elite-one-desk/uploads-restore/uploads -type f | wc -l       # the same number as:
 sudo tar -tzvf /var/backups/elite-one-desk/uploads-YYYYMMDD-HHMMSS.tar.gz | grep -c '^-'
 
