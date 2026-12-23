@@ -10,7 +10,8 @@
  *
  *   · the Pages screen's form, saved again and again with what it shows;
  *   · the Visual Editor's autosave of the stored values;
- *   · publishing, and restoring the publication into saved changes;
+ *   · publishing, and restoring a version that holds the published text into
+ *     saved changes;
  *   · text an earlier release already stored escaped twice is carried as it
  *     is: not escaped further (repairing it is a data decision).
  */
@@ -130,23 +131,32 @@ describe("29 · rich text is stored once, whatever saves it again", () => {
     }
   });
 
-  test("publishing, then restoring the publication into saved changes: the text comes back as it went", async () => {
+  test("publishing, then restoring a version that holds the published text: the text comes back as it went", async () => {
     const { pageId, sectionId } = await freshPage();
+    const publish = async () => pagesScreen("publishSection", { id: sectionId, expectedRevision: (await section(sectionId)).revision });
     assert.equal((await saveForm(sectionId, richText(TYPED))).ok, true);
-    const published = await pagesScreen("publishSection", { id: sectionId, expectedRevision: (await section(sectionId)).revision });
-    assert.equal(published.ok, true, published.message);
+    const first = await publish();
+    assert.equal(first.ok, true, first.message);
     assert.equal(bodyOf((await section(sectionId)).published)?.en, STORED);
+
+    // A restore point holds the page as it was before the publication that
+    // recorded it (publishSection records it, then publishes). So the second
+    // publication is the one whose restore point holds STORED.
+    const CHANGED = "<p>Changed</p>";
+    assert.equal((await saveForm(sectionId, richText(CHANGED))).ok, true);
+    const second = await publish();
+    assert.equal(second.ok, true, second.message);
+    assert.equal(bodyOf((await section(sectionId)).published)?.en, CHANGED);
 
     const [version] = await sql<{ id: number }[]>`select id from page_versions where page_id = ${pageId} order by id desc limit 1`;
     assert.ok(version, "publishing left no restore point");
     const restored = await pagesScreen("restorePageVersion", { pageId, versionId: version.id });
     assert.equal(restored.ok, true, restored.message);
     const rows = await sql<{ published: Values; draft: Values | null }[]>`select published, draft from page_sections where page_id = ${pageId}`;
-    assert.ok(rows.length > 0);
-    for (const row of rows) {
-      assert.equal(bodyOf(row.published)?.en, STORED);
-      if (row.draft) assert.equal(bodyOf(row.draft)?.en, STORED, "the restore escaped the text again");
-    }
+    assert.equal(rows.length, 1);
+    assert.equal(bodyOf(rows[0]!.published)?.en, CHANGED, "the restore changed the live text");
+    assert.ok(rows[0]!.draft, "the restore left no saved changes");
+    assert.equal(bodyOf(rows[0]!.draft)?.en, STORED, "the restore escaped the text again");
   });
 
   test("text an earlier release stored escaped twice is carried as it is, by the form and by the autosave", async () => {
