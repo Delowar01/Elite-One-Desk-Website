@@ -125,12 +125,15 @@ const imageText = (image: number | null, title = "A picture and its words"): Val
 });
 
 let pages = 0;
-/** A published page of its own with one image-text section, nothing pending: every race starts clean. */
-async function freshPage(image: number | null = null): Promise<{ pageId: number; sectionId: number }> {
+/**
+ * A published page of its own with one image-text section, nothing pending: every race starts clean.
+ * `builtin` makes the kind of page the seed makes, whose untouched sections it still gives artwork (Batch 29).
+ */
+async function freshPage(image: number | null = null, kind: "custom" | "builtin" = "custom"): Promise<{ pageId: number; sectionId: number }> {
   pages += 1;
   const slug = `media-refs-${RUN}-${pages}`;
   const [page] = await sql<{ id: number }[]>`
-    insert into pages (slug, kind, title_en, is_published) values (${slug}, 'custom', ${slug}, true) returning id`;
+    insert into pages (slug, kind, title_en, is_published) values (${slug}, ${kind}::page_kind, ${slug}, true) returning id`;
   const [section] = await sql<{ id: number }[]>`
     insert into page_sections (page_id, block_type, position, is_published, published)
     values (${page!.id}, 'image-text', 0, true, ${sql.json(imageText(image) as never)}) returning id`;
@@ -1392,7 +1395,8 @@ describe("26 · the deploy's scripts: the seed's shipped artwork, the row-id bac
 
   test("the seed first: it holds the artwork it attaches to an empty picture — the delete waits for it, then counts the section and refuses", async () => {
     const one = await artwork();
-    const { sectionId } = await freshPage(null);
+    // A section only the seed has written: since Batch 29 the only kind it gives artwork.
+    const { sectionId } = await freshPage(null, "builtin");
     const release = await arm("commit", "page_sections");
     try {
       const seeding = runSeed();
@@ -1421,7 +1425,7 @@ describe("26 · the deploy's scripts: the seed's shipped artwork, the row-id bac
       await tx`update page_sections set draft = jsonb_set(draft, '{image}', 'null'::jsonb)
                 where draft ->> 'image' = ${String(one.id)}`;
     });
-    const { sectionId } = await freshPage(null);
+    const { sectionId } = await freshPage(null, "builtin");
     const release = await arm("commit", "media");
     try {
       const deleting = deleteMedia(one);
@@ -1441,6 +1445,107 @@ describe("26 · the deploy's scripts: the seed's shipped artwork, the row-id bac
     const [{ n }] = await sql<{ n: number }[]>`
       select count(*)::int as n from page_sections where block_type = 'image-text' and published ->> 'image' = ${String(one.id)}`;
     assert.equal(n, 0, "a section names the deleted artwork");
+    await assertNothingDangles();
+  });
+
+  test("29 · a picture an owner cleared stays cleared, and a custom page's section is not given artwork, when the seed runs again", async () => {
+    // The test before this one deletes the shipped artwork; a seed run imports it again, whatever ran before.
+    const reimported = await runSeed();
+    assert.equal(reimported.code, 0, reimported.output.slice(-2000));
+    const one = await artwork();
+    // Cleared through the Pages screen's form, as an owner clears one: the save moves the revision.
+    const { sectionId: cleared } = await freshPage(one.id, "builtin");
+    const before = await section(cleared);
+    const saved = await pagesScreen("saveSectionAndPublish", {
+      id: cleared,
+      expectedRevision: before.revision,
+      values: JSON.stringify({ ...before.published, image: null }),
+    });
+    assert.equal(saved.ok, true, saved.message);
+    assert.equal((await section(cleared)).published.image, null);
+    // An image-text section on an editor's own page that never had a picture.
+    const { sectionId: custom } = await freshPage(null, "custom");
+    // And one the seed alone has written, which it still fills.
+    const { sectionId: untouched } = await freshPage(null, "builtin");
+
+    const seeded = await runSeed();
+    assert.equal(seeded.code, 0, seeded.output.slice(-2000));
+    assert.equal((await section(cleared)).published.image, null, "the seed filled a picture an owner cleared");
+    assert.equal((await section(custom)).published.image, null, "the seed gave artwork to a custom page's section");
+    assert.equal((await section(untouched)).published.image, one.id, "the seed no longer fills an untouched section");
+    await assertNothingDangles();
+  });
+
+  test("29 · a category's or package's picture an owner cleared, and a package taken out of its destination, stay that way when the seed runs again; untouched records are still filled", async () => {
+    type Category = { id: number; image_id: number | null; untouched: boolean };
+    type Package = Category & { destination_id: number | null };
+    const category = async (slug: string) =>
+      (await sql<Category[]>`select id, image_id, updated_at = created_at as untouched from service_categories where slug = ${slug}`)[0]!;
+    const travelPackage = async (slug: string) =>
+      (await sql<Package[]>`
+        select id, image_id, destination_id, updated_at = created_at as untouched from travel_packages where slug = ${slug}`)[0]!;
+    const artworkId = async (name: string) =>
+      (await sql<{ id: number }[]>`select id from media where filename = ${`${name}.webp`}`)[0]?.id;
+    const imported = await runSeed();
+    assert.equal(imported.code, 0, imported.output.slice(-2000));
+
+    // Cleared on the Categories screen, as an owner clears one: every other field posted as it stands.
+    const [form] = await sql<Record<string, string | number | boolean | null>[]>`
+      select id, title_en, title_ar, tagline_en, tagline_ar, summary_en, summary_ar, body_en, body_ar,
+             cta_label_en, cta_label_ar, cta_href, icon, sort_order, is_published
+        from service_categories where slug = 'business-setup'`;
+    assert.ok(form, "the fixture has the business-setup category");
+    const fields: Record<string, string | number> = {
+      id: Number(form.id), titleEn: String(form.title_en), titleAr: String(form.title_ar ?? ""),
+      taglineEn: String(form.tagline_en ?? ""), taglineAr: String(form.tagline_ar ?? ""),
+      summaryEn: String(form.summary_en ?? ""), summaryAr: String(form.summary_ar ?? ""),
+      bodyEn: String(form.body_en ?? ""), bodyAr: String(form.body_ar ?? ""),
+      ctaLabelEn: String(form.cta_label_en ?? ""), ctaLabelAr: String(form.cta_label_ar ?? ""), ctaHref: String(form.cta_href ?? ""),
+      icon: String(form.icon), sortOrder: Number(form.sort_order), imageId: "",
+    };
+    if (form.is_published) fields.isPublished = "on";
+    const saved = await call("app/(backoffice)/admin/(shell)/categories/actions.ts", `/admin/categories/${form.id}`, "updateCategory", [{ ok: false }, formOf(fields)]);
+    assert.equal(saved.ok, true, saved.message);
+    const clearedCategory = await category("business-setup");
+    assert.equal(clearedCategory.image_id, null);
+    assert.equal(clearedCategory.untouched, false, "the Categories screen's save did not move updated_at");
+
+    // A package an owner saved without its picture and without a destination, as the Packages screen writes it
+    // (packages/actions.ts sets updated_at with the values).
+    await sql`update travel_packages set image_id = null, destination_id = null, updated_at = now() where slug = 'cairo-and-giza-classic'`;
+
+    // Records only the seed has written that lack the picture and the destination: these it still fills.
+    await sql`update service_categories set image_id = null where slug = 'license-renewal'`;
+    await sql`update travel_packages set image_id = null, destination_id = null where slug = 'nile-cruise-luxor-aswan'`;
+    assert.equal((await category("license-renewal")).untouched, true, "the fixture's license-renewal category has been written by more than the seed");
+    assert.equal((await travelPackage("nile-cruise-luxor-aswan")).untouched, true, "the fixture's Nile package has been written by more than the seed");
+
+    const seeded = await runSeed();
+    assert.equal(seeded.code, 0, seeded.output.slice(-2000));
+    const [egypt] = await sql<{ id: number }[]>`select id from package_destinations where slug = 'egypt'`;
+    assert.ok(egypt, "the seed made the egypt destination");
+
+    assert.equal((await category("business-setup")).image_id, null, "the seed filled a category picture an owner cleared");
+    const edited = await travelPackage("cairo-and-giza-classic");
+    assert.equal(edited.image_id, null, "the seed filled a package picture an owner cleared");
+    assert.equal(edited.destination_id, null, "the seed put a package an owner took out back into its destination");
+
+    const renewal = await category("license-renewal");
+    assert.equal(renewal.image_id, await artworkId("license-renewal"), "the seed no longer fills an untouched category");
+    assert.equal(renewal.untouched, true, "the seed moved updated_at: the record would now look edited");
+    const nile = await travelPackage("nile-cruise-luxor-aswan");
+    assert.equal(nile.image_id, await artworkId("egypt"), "the seed no longer fills an untouched package");
+    assert.equal(nile.destination_id, egypt.id, "the seed no longer files an untouched package under its destination");
+    assert.equal(nile.untouched, true, "the seed moved updated_at: the record would now look edited");
+
+    // Run again: nothing moves.
+    const snapshot = async () =>
+      sql`select slug, image_id, updated_at from service_categories union all
+          select slug, image_id, updated_at from travel_packages order by 1, 3`;
+    const before = await snapshot();
+    const again = await runSeed();
+    assert.equal(again.code, 0, again.output.slice(-2000));
+    assert.deepEqual(await snapshot(), before, "a second seed run changed a picture or an updated_at");
     await assertNothingDangles();
   });
 

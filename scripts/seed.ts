@@ -520,8 +520,9 @@ async function seedPackages() {
       .onConflictDoNothing({ target: travelPackages.slug });
   }
 
-  // Attach the shipped packages to their destination — only where the package
-  // has none, so a later editorial decision is never overwritten.
+  // Attach the shipped packages to their destination, only where the package
+  // has none and no editor has saved it: a package an owner took out of its
+  // destination is stored with none too, and must stay that way (Batch 29).
   for (const [packageSlug, destinationSlug] of Object.entries(PACKAGE_DESTINATION)) {
     const [destination] = await db
       .select({ id: packageDestinations.id })
@@ -532,7 +533,13 @@ async function seedPackages() {
     await db
       .update(travelPackages)
       .set({ destinationId: destination.id })
-      .where(and(eq(travelPackages.slug, packageSlug), isNull(travelPackages.destinationId)));
+      .where(
+        and(
+          eq(travelPackages.slug, packageSlug),
+          isNull(travelPackages.destinationId),
+          untouchedSinceInsert(travelPackages),
+        ),
+      );
   }
   console.log(`· ${PACKAGES.length} travel packages`);
 }
@@ -556,14 +563,46 @@ async function holdArtwork(tx: Parameters<Parameters<typeof db.transaction>[0]>[
 /**
  * Imports the shipped artwork and attaches it wherever a picture slot is still
  * empty. Only nulls are filled, so an owner who has replaced an image keeps
- * their choice across re-runs. A picture an owner cleared is stored as null
- * too, so it is filled again: a known limitation of this function
- * (docs/release/release-hardening-batch-26.md §1.7), unchanged here.
+ * their choice across re-runs.
+ *
+ * A picture an owner cleared is stored as null too, and until Batch 29 it was
+ * filled again at every deploy, as was an image-text section on a custom page
+ * that never had a picture (docs/release/release-hardening-batch-26.md §1.7).
+ * A section's artwork is now attached only to a section nobody but the seed has
+ * written (`seededOnly`), and a category's or package's only to a record nobody
+ * but the seed has written (`untouchedSinceInsert`), so a cleared picture stays
+ * cleared. Each is re-read under a row lock before the artwork is held: the
+ * record first, then the media row, the order an editor's save takes.
  */
 /** A section whose `image` slot holds nothing: absent, or null. */
 function emptyPicture(published: unknown): boolean {
   const values = (published ?? {}) as Record<string, unknown>;
   return values.image === null || values.image === undefined;
+}
+
+/**
+ * A section only the seed has written: on a built-in page (`seedPage` makes
+ * only those; an editor's page is custom), published rather than pending, at
+ * revision 0 and with no editor recorded. Every save, publication and restore
+ * an editor makes goes through the revision guard, which moves the revision
+ * (`lib/db/revision.ts`); the seed and the row-id backfill never move it. So an
+ * owner who cleared a picture, or added the section, has moved it. Batch 29.
+ */
+function seededOnly(row: { kind: string; isDraftOnly: boolean; revision: number; updatedBy: number | null }): boolean {
+  return row.kind === "builtin" && !row.isDraftOnly && row.revision === 0 && row.updatedBy === null;
+}
+
+/**
+ * A service category or travel package nothing but the seed has written since
+ * it was inserted. These tables keep no revision, but every editor write that
+ * can change a picture or a destination also sets `updated_at`: the Categories
+ * and Packages screens, the package switch, a Visual Editor publication. The
+ * seed never does. Both columns default to `now()` in the same insert, so
+ * equality, compared in SQL at full precision, means no editor has saved the
+ * row. When in doubt it declines, which leaves the owner's value. Batch 29.
+ */
+function untouchedSinceInsert(table: typeof serviceCategories | typeof travelPackages) {
+  return sql`${table.updatedAt} = ${table.createdAt}`;
 }
 
 async function seedImagery() {
@@ -586,11 +625,21 @@ async function seedImagery() {
     const id = ids.get(image);
     if (!id) continue;
     await db.transaction(async (tx) => {
+      const [row] = await tx
+        .select({ id: serviceCategories.id })
+        .from(serviceCategories)
+        .where(
+          and(
+            eq(serviceCategories.slug, slug),
+            isNull(serviceCategories.imageId),
+            untouchedSinceInsert(serviceCategories),
+          ),
+        )
+        .for("no key update");
+      if (!row) return;
       if (!(await holdArtwork(tx, id))) return;
-      await tx
-        .update(serviceCategories)
-        .set({ imageId: id })
-        .where(and(eq(serviceCategories.slug, slug), isNull(serviceCategories.imageId)));
+      // `updated_at` is left alone: the record stays one no editor has saved.
+      await tx.update(serviceCategories).set({ imageId: id }).where(eq(serviceCategories.id, row.id));
     });
   }
 
@@ -602,21 +651,32 @@ async function seedImagery() {
     "destination-feature": "egypt",
     "image-text": "one-desk",
   };
-  const sections = await db.select().from(pageSections);
+  const sectionColumns = {
+    id: pageSections.id,
+    blockType: pageSections.blockType,
+    published: pageSections.published,
+    isDraftOnly: pageSections.isDraftOnly,
+    revision: pageSections.revision,
+    updatedBy: pageSections.updatedBy,
+    kind: pages.kind,
+  };
+  const sections = await db.select(sectionColumns).from(pageSections).innerJoin(pages, eq(pages.id, pageSections.pageId));
   for (const section of sections) {
     const image = byBlock[section.blockType];
     const id = image ? ids.get(image) : undefined;
     if (!id) continue;
-    if (!emptyPicture(section.published)) continue;
-    // The row, read again under its lock — an editor may have chosen a picture
-    // since the list above was read — then the artwork, then the write.
+    if (!seededOnly(section) || !emptyPicture(section.published)) continue;
+    // The row, read again under its lock — an editor may have chosen a picture,
+    // or cleared one, since the list above was read — then the artwork, then
+    // the write. A page's kind does not change, so the join is read unlocked.
     await db.transaction(async (tx) => {
       const [row] = await tx
-        .select({ published: pageSections.published })
+        .select(sectionColumns)
         .from(pageSections)
+        .innerJoin(pages, eq(pages.id, pageSections.pageId))
         .where(eq(pageSections.id, section.id))
-        .for("no key update");
-      if (!row || !emptyPicture(row.published)) return;
+        .for("no key update", { of: pageSections });
+      if (!row || !seededOnly(row) || !emptyPicture(row.published)) return;
       if (!(await holdArtwork(tx, id))) return;
       await tx
         .update(pageSections)
@@ -636,11 +696,15 @@ async function seedImagery() {
     const id = ids.get(image);
     if (!id) continue;
     await db.transaction(async (tx) => {
+      const [row] = await tx
+        .select({ id: travelPackages.id })
+        .from(travelPackages)
+        .where(and(eq(travelPackages.slug, slug), isNull(travelPackages.imageId), untouchedSinceInsert(travelPackages)))
+        .for("no key update");
+      if (!row) return;
       if (!(await holdArtwork(tx, id))) return;
-      await tx
-        .update(travelPackages)
-        .set({ imageId: id })
-        .where(and(eq(travelPackages.slug, slug), isNull(travelPackages.imageId)));
+      // `updated_at` is left alone: the record stays one no editor has saved.
+      await tx.update(travelPackages).set({ imageId: id }).where(eq(travelPackages.id, row.id));
     });
   }
 

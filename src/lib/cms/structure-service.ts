@@ -3,7 +3,7 @@ import "server-only";
 import { and, asc, eq, sql } from "drizzle-orm";
 
 import { db } from "@/lib/db";
-import { updatePageGuarded, updatePageGuardedIn } from "@/lib/db/revision";
+import { lockPageForWrite, updatePageGuarded, updatePageGuardedIn } from "@/lib/db/revision";
 import { holdMedia } from "@/lib/media/hold";
 import { pageSections, pages, reusableComponents } from "@/lib/db/schema";
 
@@ -860,6 +860,12 @@ export async function discardLayoutDraft(context: Context): Promise<StructureRes
   let removed = 0;
 
   await db.transaction(async (tx) => {
+    // Page first, then its sections by id: the one order `lockPageForWrite`
+    // defines. Deleting the pending rows before taking the page locked sections
+    // first, the opposite of every page-wide writer, so a publication of the
+    // same page could deadlock with it (release-hardening-batch-26.md §11).
+    // Batch 29. The guard below still decides; a page that is gone locks nothing.
+    await lockPageForWrite(tx, context.pageId);
     const gone = await tx
       .delete(pageSections)
       .where(and(eq(pageSections.pageId, context.pageId), eq(pageSections.isDraftOnly, true)))

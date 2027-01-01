@@ -19,8 +19,11 @@ export const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || "http://localhost:30
 export const getDatabaseUrl = () => required("DATABASE_URL", process.env.DATABASE_URL);
 
 /**
- * Signs session cookies, preview tokens and the IP hash pepper. A short secret
- * is refused rather than silently weakening every derived value.
+ * The pepper of every stored IP hash (sessions, login attempts, the enquiry
+ * form's rate limits) and the key of the admin forms' signed bases. Session
+ * tokens are found by their own hash and do not depend on it (Batch 29:
+ * DEPLOYMENT.md, *Rotating a secret*). A short secret is refused rather than
+ * silently weakening every derived value.
  */
 export const getAuthSecret = () => {
   const secret = required("AUTH_SECRET", process.env.AUTH_SECRET);
